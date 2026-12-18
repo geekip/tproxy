@@ -38,9 +38,18 @@ static SSL_CTX *context;
 static struct sockaddr_storage server;
 static socklen_t server_len;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static unsigned active;
+static bool stopping;
+static void at_shutdown(void);
+/* Join completed workers before their slots are reused. OpenSSL's thread
+ * destructors must finish before process-wide TLS teardown. */
+static struct job {
+    pthread_t tid;
+    bool joinable;
+    struct channel *channel;
+} jobs[AT_MAX_SESSIONS];
 
 struct channel {
+    struct job *job;
     int control, datagram, fd;
     SSL *ssl;
     uint32_t sid;
@@ -88,6 +97,8 @@ int at_init(const char *ip, unsigned short port, const char *sni,
         if (!(ca ? SSL_CTX_load_verify_locations(context, ca, NULL)
                  : SSL_CTX_set_default_verify_paths(context))) goto fail;
     }
+    /* LIFO: TLS has already registered its process cleanup. */
+    if (atexit(at_shutdown)) goto fail;
     at_enabled = true;
     return 0;
 fail:
@@ -182,8 +193,17 @@ static bool tls_io(SSL *ssl, unsigned char *p, size_t size, bool writing) {
 }
 
 static bool authenticate(struct channel *c) {
-    c->fd = dial();
-    if (c->fd < 0 || timeouts(c->fd)) return false;
+    int fd = dial();
+    if (fd < 0) return false;
+    pthread_mutex_lock(&lock);
+    if (stopping) {
+        pthread_mutex_unlock(&lock);
+        close(fd);
+        return false;
+    }
+    c->fd = fd;
+    pthread_mutex_unlock(&lock);
+    if (timeouts(fd)) return false;
     c->ssl = SSL_new(context);
     if (!c->ssl || !SSL_set_fd(c->ssl, c->fd)) return false;
     if (!verify_ip && !SSL_set_tlsext_host_name(c->ssl, name)) return false;
@@ -388,10 +408,15 @@ static bool reuse(struct channel *c) {
     pthread_mutex_lock(&lock);
     entry.next = pool;
     pool = &entry;
-    while (entry.control < 0 && !pthread_cond_timedwait(&entry.ready, &lock, &until)) {}
+    while (!stopping && entry.control < 0 && !pthread_cond_timedwait(&entry.ready, &lock, &until)) {}
     struct idle **p = &pool;
     while (*p != &entry) p = &(*p)->next;
     *p = entry.next;
+    if (stopping && entry.control >= 0) {
+        close(entry.control);
+        if (entry.datagram >= 0) close(entry.datagram);
+        entry.control = -1;
+    }
     c->control = entry.control;
     c->datagram = entry.datagram;
     pthread_mutex_unlock(&lock);
@@ -401,8 +426,10 @@ static bool reuse(struct channel *c) {
 
 static void disconnect(struct channel *c) {
     SSL_free(c->ssl);
+    pthread_mutex_lock(&lock);
     if (c->fd >= 0) close(c->fd);
     c->fd = -1;
+    pthread_mutex_unlock(&lock);
     c->ssl = NULL;
     c->packet = c->sid = 0;
     c->v2 = false;
@@ -435,8 +462,11 @@ static void *run(void *ptr) {
     c->rx = malloc(MAX_FRAME);
     do {
         bool clean = serve(c);
+        pthread_mutex_lock(&lock);
         close(c->control);
         if (c->datagram >= 0) close(c->datagram);
+        c->datagram = c->control = -1;
+        pthread_mutex_unlock(&lock);
         free(c->udp);
         c->udp = NULL;
         if (!clean) break;
@@ -444,11 +474,30 @@ static void *run(void *ptr) {
     disconnect(c);
     free(c->tx);
     free(c->rx);
-    free(c);
     pthread_mutex_lock(&lock);
-    --active;
+    c->job->channel = NULL;
     pthread_mutex_unlock(&lock);
+    free(c);
     return NULL;
+}
+
+static void at_shutdown(void) {
+    pthread_mutex_lock(&lock);
+    stopping = true;
+    for (struct idle *p = pool; p; p = p->next) pthread_cond_signal(&p->ready);
+    for (size_t i = 0; i < AT_MAX_SESSIONS; ++i) {
+        struct channel *c = jobs[i].channel;
+        if (!c) continue;
+        /* Wake blocking reads and poll. Only the owner actually closes. */
+        if (c->fd >= 0) shutdown(c->fd, SHUT_RDWR);
+        if (c->control >= 0) shutdown(c->control, SHUT_RDWR);
+        if (c->datagram >= 0) shutdown(c->datagram, SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&lock);
+    for (size_t i = 0; i < AT_MAX_SESSIONS; ++i)
+        if (jobs[i].joinable) pthread_join(jobs[i].tid, NULL);
+    SSL_CTX_free(context);
+    OPENSSL_cleanse(secret, sizeof secret);
 }
 
 int at_open(int *udp_fd) {
@@ -463,6 +512,7 @@ int at_open(int *udp_fd) {
     }
     int err = 0;
     pthread_mutex_lock(&lock);
+    if (stopping) { err = ECANCELED; goto done; }
     for (struct idle *p = pool; p; p = p->next) {
         if (p->control >= 0) continue;
         p->control = io[1];
@@ -470,25 +520,35 @@ int at_open(int *udp_fd) {
         pthread_cond_signal(&p->ready);
         goto done;
     }
-    if (active >= AT_MAX_SESSIONS) {
+    struct job *job = NULL;
+    for (size_t i = 0; i < AT_MAX_SESSIONS; ++i) {
+        if (!jobs[i].channel) { job = &jobs[i]; break; }
+    }
+    if (!job) {
         err = EAGAIN;
     } else {
+        if (job->joinable) {
+            pthread_join(job->tid, NULL);
+            job->joinable = false;
+        }
         struct channel *c = calloc(1, sizeof *c);
         if (!c) { err = ENOMEM; goto done; }
         c->control = io[1];
         c->datagram = udp[1];
         c->fd = -1;
-        pthread_t tid;
+        c->job = job;
         pthread_attr_t attr;
         err = pthread_attr_init(&attr);
         if (!err) {
-            err = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-            if (!err) err = pthread_attr_setstacksize(&attr, 512 * 1024);
-            if (!err) err = pthread_create(&tid, &attr, run, c);
+            err = pthread_attr_setstacksize(&attr, 512 * 1024);
+            if (!err) err = pthread_create(&job->tid, &attr, run, c);
             pthread_attr_destroy(&attr);
         }
         if (err) free(c);
-        else ++active;
+        else {
+            job->channel = c;
+            job->joinable = true;
+        }
     }
 done:
     pthread_mutex_unlock(&lock);

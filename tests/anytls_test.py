@@ -160,7 +160,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         ctx = tls_context(root)
-        for mode in ("tcp", "udp", "denied", "badcert"):
+        # Exercise process teardown while TLS workers are closing UDP associations.
+        repeats = int(os.environ.get("AT_UDP_REPEATS", "3"))
+        for mode in ("tcp", "denied", "badcert") + ("udp",) * max(1, repeats):
             test(sys.argv[1], ctx, root / "ca.pem", mode)
 
 

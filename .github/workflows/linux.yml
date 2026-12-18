@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y libssl-dev libcurl4-openssl-dev
@@ -15,6 +15,12 @@ jobs:
       - run: make -j2 ANYTLS=0 IPSET_CLI=1 && build/release-cli-noanytls/tproxy --version
       - run: make check-network DOH=1
       - run: make check ANYTLS=0
+      - name: Repeat TLS shutdown with sanitizers
+        env:
+          AT_UDP_REPEATS: 12
+        run: |
+          cc -std=c99 -D_GNU_SOURCE -DWITH_ANYTLS -DAT_TESTING -pthread -Isrc -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -no-pie tests/at_client.c src/anytls.c src/at_wire.c src/at_padding.c -lssl -lcrypto -o build/at-sanitized
+          UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/anytls_test.py build/at-sanitized
   interop:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -32,16 +38,16 @@ jobs:
             repo: MetaCubeX/mihomo
             revision: ab405bad5beeeac8b003bb01f60f134f6df54471
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: ${{ matrix.repo }}
           ref: ${{ matrix.revision }}
           path: peer
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         if: matrix.kind != 'geekip'
         with:
           go-version: stable
