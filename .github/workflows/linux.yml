@@ -1,0 +1,58 @@
+name: Linux build and AnyTLS interoperability
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev libcurl4-openssl-dev
+      - run: make -j2 DOH=1 && build/release-doh/tproxy --help
+      - run: make -j2 ANYTLS=0 IPSET_CLI=1 && build/release-cli-noanytls/tproxy --version
+      - run: make check-network DOH=1
+      - run: make check ANYTLS=0
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: geekip
+            repo: geekip/anytls
+            revision: 622f41ee9c3b8f7252c6ce1180340c4c60f93029
+          - kind: anytls-go
+            repo: anytls/anytls-go
+            revision: 9666872946857b50a74fdb692896d77b53773cb2
+          - kind: mihomo
+            repo: MetaCubeX/mihomo
+            revision: ab405bad5beeeac8b003bb01f60f134f6df54471
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.revision }}
+          path: peer
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        if: matrix.kind != 'geekip'
+        with:
+          go-version: stable
+          cache: false
+      - name: Compile reference server and check TCP and UDP
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          case "$KIND" in
+            geekip) make -C peer/src/server && cp peer/build/anytls-server ./server ;;
+            anytls-go) ( cd peer && go build -o ../server ./cmd/server ) ;;
+            mihomo) ( cd peer && go build -o ../server . ) ;;
+          esac
+          sh tests/interop.sh "$KIND" "$PWD/server"
